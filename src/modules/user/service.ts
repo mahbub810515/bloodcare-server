@@ -133,7 +133,14 @@ export async function getUserById(userId: string) {
   return sanitizeUser(user);
 }
 
-export async function updateUserStatus(userId: string, status: UserStatus) {
+export async function updateUserStatus(
+  actorId: string,
+  userId: string,
+  status: UserStatus,
+) {
+  if (actorId === userId) {
+    throw new ApiError(403, "You cannot change your own account status");
+  }
   const collection = usersCollection();
   const updated = await collection.findOneAndUpdate(
     { _id: parseObjectId(userId) },
@@ -144,10 +151,32 @@ export async function updateUserStatus(userId: string, status: UserStatus) {
   return sanitizeUser(updated);
 }
 
-export async function updateUserRole(userId: string, role: UserRole) {
+export async function updateUserRole(
+  actorId: string,
+  userId: string,
+  role: UserRole,
+) {
+  if (actorId === userId) {
+    throw new ApiError(403, "You cannot change your own role");
+  }
   const collection = usersCollection();
+  const targetId = parseObjectId(userId);
+  const existing = await collection.findOne({ _id: targetId });
+  if (!existing) throw new ApiError(404, "User not found");
+
+  const currentRole = existing.role ?? "donor";
+  if (role !== currentRole) {
+    const allowed =
+      (currentRole === "donor" &&
+        (role === "volunteer" || role === "admin")) ||
+      (currentRole === "volunteer" && role === "admin");
+    if (!allowed) {
+      throw new ApiError(403, "This role change is not allowed");
+    }
+  }
+
   const updated = await collection.findOneAndUpdate(
-    { _id: parseObjectId(userId) },
+    { _id: targetId },
     { $set: { role, updatedAt: new Date() } },
     { returnDocument: "after" },
   );
