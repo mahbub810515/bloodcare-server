@@ -20,6 +20,20 @@ export const createCheckoutSession = asyncHandler(
   },
 );
 
+export const confirmCheckoutSession = asyncHandler(
+  async (req: Request, res: Response) => {
+    if (!req.user) throw new ApiError(401, "Unauthorized");
+    const session = await fundingService.confirmCheckoutSession(
+      req.user,
+      String(req.body.sessionId),
+    );
+    return sendSuccess(res, {
+      message: "Checkout session verified successfully",
+      data: session,
+    });
+  },
+);
+
 export const handleStripeWebhook = asyncHandler(
   async (req: Request, res: Response) => {
     const header = req.headers["stripe-signature"];
@@ -31,6 +45,22 @@ export const handleStripeWebhook = asyncHandler(
     return sendSuccess(res, {
       message: "Webhook processed successfully",
       data: result,
+    });
+  },
+);
+
+export const getFundingHistory = asyncHandler(
+  async (req: Request, res: Response) => {
+    if (!req.user) throw new ApiError(401, "Unauthorized");
+    const query = fundingHistoryQuerySchema.parse(req.query);
+    const result = await fundingService.getFundingHistoryForUser(
+      req.user,
+      query,
+    );
+    return sendSuccess(res, {
+      message: "Funding history fetched successfully",
+      data: result.fundings,
+      meta: result.meta,
     });
   },
 );
