@@ -1,4 +1,4 @@
-import { ObjectId, type Filter, type Sort, type WithId } from "mongodb";
+import type { Filter, Sort, WithId } from "mongodb";
 import { getDb } from "../../config/database.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { parseObjectId } from "../../utils/objectId.js";
@@ -7,7 +7,14 @@ import type { AuthUser } from "../auth/interface.js";
 import type { DonationDocument, DonationStatus } from "./interface.js";
 
 function donationsCollection() {
-  return getDb().collection<DonationDocument>("donation");
+  return getDb().collection<DonationDocument>("donationRequests");
+}
+
+async function findDonationById(id: string) {
+  const objectId = parseObjectId(id);
+  return donationsCollection().findOne({
+    $or: [{ _id: objectId }, { _id: id }],
+  } as Filter<DonationDocument>);
 }
 
 const STATUS_TRANSITIONS: Record<DonationStatus, DonationStatus[]> = {
@@ -20,31 +27,41 @@ const STATUS_TRANSITIONS: Record<DonationStatus, DonationStatus[]> = {
 export function serializeDonation(
   doc: WithId<DonationDocument>,
   includeDonor = true,
+  includeRequester = true,
 ) {
   const base = {
+    id: doc._id.toString(),
     _id: doc._id.toString(),
-    requesterId: doc.requesterId.toString(),
-    requesterName: doc.requesterName,
-    requesterEmail: doc.requesterEmail,
     recipientName: doc.recipientName,
-    recipientDistrict: doc.recipientDistrict,
-    recipientUpazila: doc.recipientUpazila,
+    recipientDistrict:
+      doc.recipientDistrict ?? doc.district ?? "",
+    recipientUpazila:
+      doc.recipientUpazila ?? doc.upazila ?? "",
     hospitalName: doc.hospitalName,
-    fullAddress: doc.fullAddress,
+    address: doc.address ?? doc.fullAddress ?? "",
     bloodGroup: doc.bloodGroup,
     donationDate: doc.donationDate,
     donationTime: doc.donationTime,
-    requestMessage: doc.requestMessage ?? "",
+    message: doc.message ?? "",
     status: doc.status,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
 
-  if (!includeDonor) return base;
+  const withRequester = includeRequester
+    ? {
+        ...base,
+        requesterId: doc.requesterId,
+        requesterName: doc.requesterName,
+        requesterEmail: doc.requesterEmail,
+      }
+    : base;
+
+  if (!includeDonor) return withRequester;
 
   return {
-    ...base,
-    donorId: doc.donorId ? doc.donorId.toString() : null,
+    ...withRequester,
+    donorId: doc.donorId ?? null,
     donorName: doc.donorName ?? null,
     donorEmail: doc.donorEmail ?? null,
   };
@@ -57,27 +74,30 @@ export async function createDonation(
     recipientDistrict: string;
     recipientUpazila: string;
     hospitalName: string;
-    fullAddress: string;
+    address: string;
     bloodGroup: DonationDocument["bloodGroup"];
-    donationDate: Date;
+    donationDate: string;
     donationTime: string;
-    requestMessage?: string;
+    message: string;
   },
 ) {
+  if (user.status === "blocked") {
+    throw new ApiError(403, "Your account is blocked");
+  }
   const now = new Date();
   const doc: DonationDocument = {
-    requesterId: parseObjectId(user._id, "user id"),
+    requesterId: user._id,
     requesterName: user.name,
     requesterEmail: user.email,
     recipientName: input.recipientName,
     recipientDistrict: input.recipientDistrict,
     recipientUpazila: input.recipientUpazila,
     hospitalName: input.hospitalName,
-    fullAddress: input.fullAddress,
+    address: input.address,
     bloodGroup: input.bloodGroup,
     donationDate: input.donationDate,
     donationTime: input.donationTime,
-    requestMessage: input.requestMessage ?? "",
+    message: input.message,
     status: "pending",
     donorId: null,
     donorName: null,
@@ -111,9 +131,9 @@ export async function listDonations(
   }
 
   const { page, limit, skip } = getPagination(options.page, options.limit);
-  const sort: Sort = {
-    [options.sortBy]: options.sortOrder === "asc" ? 1 : -1,
-  };
+  const sort: Sort = canSeeAll
+    ? { [options.sortBy]: options.sortOrder === "asc" ? 1 : -1 }
+    : { createdAt: -1 };
 
   const [total, docs] = await Promise.all([
     collection.countDocuments(filter),
@@ -125,6 +145,7 @@ export async function listDonations(
       serializeDonation(
         doc,
         doc.status === "inprogress" || doc.status === "done",
+        Boolean(user),
       ),
     ),
     meta: getPaginationMeta(total, page, limit),
@@ -137,7 +158,7 @@ export async function listMyDonations(
 ) {
   const collection = donationsCollection();
   const filter: Filter<DonationDocument> = {
-    requesterId: parseObjectId(user._id, "user id"),
+    requesterId: user._id,
   };
   if (options.status) filter.status = options.status;
 
@@ -158,16 +179,22 @@ export async function listMyDonations(
   };
 }
 
-export async function getDonationById(id: string) {
-  const donation = await donationsCollection().findOne({
-    _id: parseObjectId(id),
-  });
+export async function getDonationById(id: string, user: AuthUser) {
+  const donation = await findDonationById(id);
   if (!donation) throw new ApiError(404, "Donation request not found");
+
+  const isOwner = donation.requesterId === user._id;
+  const isAssignedDonor = donation.donorId === user._id;
+  const isStaff = user.role === "admin" || user.role === "volunteer";
+  if (!isOwner && !isAssignedDonor && !isStaff && donation.status !== "pending") {
+    throw new ApiError(403, "Forbidden");
+  }
+
   return serializeDonation(donation);
 }
 
 function assertOwnerOrAdmin(doc: WithId<DonationDocument>, user: AuthUser) {
-  const isOwner = doc.requesterId.toString() === user._id;
+  const isOwner = doc.requesterId === user._id;
   if (!isOwner && user.role !== "admin") {
     throw new ApiError(403, "Forbidden");
   }
@@ -181,15 +208,15 @@ export async function updateDonation(
     recipientDistrict: string;
     recipientUpazila: string;
     hospitalName: string;
-    fullAddress: string;
+    address: string;
     bloodGroup: DonationDocument["bloodGroup"];
-    donationDate: Date;
+    donationDate: string;
     donationTime: string;
-    requestMessage: string;
+    message: string;
   }>,
 ) {
   const collection = donationsCollection();
-  const existing = await collection.findOne({ _id: parseObjectId(id) });
+  const existing = await findDonationById(id);
   if (!existing) throw new ApiError(404, "Donation request not found");
   assertOwnerOrAdmin(existing, user);
 
@@ -212,7 +239,7 @@ export async function updateDonation(
 
 export async function deleteDonation(id: string, user: AuthUser) {
   const collection = donationsCollection();
-  const existing = await collection.findOne({ _id: parseObjectId(id) });
+  const existing = await findDonationById(id);
   if (!existing) throw new ApiError(404, "Donation request not found");
   assertOwnerOrAdmin(existing, user);
 
@@ -221,13 +248,17 @@ export async function deleteDonation(id: string, user: AuthUser) {
 }
 
 export async function acceptDonation(id: string, user: AuthUser) {
-  const collection = donationsCollection();
-  const donationId = parseObjectId(id);
-  const userId = parseObjectId(user._id, "user id");
+  if (user.status === "blocked") {
+    throw new ApiError(403, "Your account is blocked");
+  }
+  if (user.role !== "donor") {
+    throw new ApiError(403, "Only donors can accept donation requests");
+  }
 
-  const existing = await collection.findOne({ _id: donationId });
+  const collection = donationsCollection();
+  const existing = await findDonationById(id);
   if (!existing) throw new ApiError(404, "Donation request not found");
-  if (existing.requesterId.equals(userId)) {
+  if (existing.requesterId === user._id) {
     throw new ApiError(400, "You cannot accept your own donation request");
   }
   if (existing.status !== "pending") {
@@ -236,15 +267,15 @@ export async function acceptDonation(id: string, user: AuthUser) {
 
   const updated = await collection.findOneAndUpdate(
     {
-      _id: donationId,
+      _id: existing._id,
       status: "pending",
       donorId: null,
-      requesterId: { $ne: userId },
+      requesterId: { $ne: user._id },
     },
     {
       $set: {
         status: "inprogress",
-        donorId: userId,
+        donorId: user._id,
         donorName: user.name,
         donorEmail: user.email,
         updatedAt: new Date(),
@@ -265,8 +296,7 @@ export async function updateDonationStatus(
   targetStatus: DonationStatus,
 ) {
   const collection = donationsCollection();
-  const donationId = parseObjectId(id);
-  const existing = await collection.findOne({ _id: donationId });
+  const existing = await findDonationById(id);
   if (!existing) throw new ApiError(404, "Donation request not found");
 
   const currentStatus = existing.status;
@@ -281,8 +311,8 @@ export async function updateDonationStatus(
   if (user.role === "admin" || user.role === "volunteer") {
     // Admin and volunteer can update status for any valid transition.
   } else if (user.role === "donor") {
-    const isOwner = existing.requesterId.toString() === user._id;
-    const isAssignedDonor = existing.donorId?.toString() === user._id;
+    const isOwner = existing.requesterId === user._id;
+    const isAssignedDonor = existing.donorId === user._id;
 
     if (currentStatus === "pending") {
       if (!(isOwner && targetStatus === "canceled")) {
@@ -303,7 +333,7 @@ export async function updateDonationStatus(
   }
 
   const updated = await collection.findOneAndUpdate(
-    { _id: donationId, status: currentStatus },
+    { _id: existing._id, status: currentStatus },
     { $set: { status: targetStatus, updatedAt: new Date() } },
     { returnDocument: "after" },
   );
