@@ -1,4 +1,4 @@
-import { ObjectId, type Filter, type WithId } from "mongodb";
+import { type Filter, type Sort, type WithId } from "mongodb";
 import Stripe from "stripe";
 import { env } from "../../config/env.js";
 import { getDb } from "../../config/database.js";
@@ -6,7 +6,7 @@ import { PAID_PAYMENT_STATUSES } from "../../config/constants.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { isObjectId, parseObjectId } from "../../utils/objectId.js";
 import { getPagination, getPaginationMeta } from "../../utils/pagination.js";
-import type { AuthUser } from "../auth/interface.js";
+import type { AuthUser, UserRole } from "../auth/interface.js";
 import type { UserDocument } from "../user/interface.js";
 import type { FundingDocument } from "./interface.js";
 
@@ -28,6 +28,7 @@ function getStripe(): Stripe {
 
 function serializeFunding(doc: WithId<FundingDocument>) {
   return {
+    id: doc._id.toString(),
     _id: doc._id.toString(),
     userId: doc.userId.toString(),
     userName: doc.userName,
@@ -40,12 +41,17 @@ function serializeFunding(doc: WithId<FundingDocument>) {
 }
 
 export async function createCheckoutSession(user: AuthUser, amount: number) {
+  if (user.status === "blocked") {
+    throw new ApiError(403, "Your account is blocked");
+  }
+
   const stripe = getStripe();
   const clientUrl = env.CLIENT_URL.replace(/\/+$/, "");
 
   const session = await stripe.checkout.sessions.create({
     mode: "payment",
     customer_email: user.email,
+    client_reference_id: user._id,
     line_items: [
       {
         quantity: 1,
@@ -63,8 +69,8 @@ export async function createCheckoutSession(user: AuthUser, amount: number) {
       userName: user.name,
       userEmail: user.email,
     },
-    success_url: `${clientUrl}/funding?success=true&session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${clientUrl}/funding?canceled=true`,
+    success_url: `${clientUrl}/funding/success?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${clientUrl}/funding/cancel`,
   });
 
   if (!session.url) {
@@ -76,6 +82,66 @@ export async function createCheckoutSession(user: AuthUser, amount: number) {
     url: session.url,
     amount,
   };
+}
+
+async function storePaidSession(
+  session: Stripe.Checkout.Session,
+  createdAt?: Date,
+) {
+  if (session.payment_status !== "paid") return null;
+
+  const metadata = session.metadata ?? {};
+  const rawUserId =
+    metadata.userId ??
+    (typeof session.client_reference_id === "string"
+      ? session.client_reference_id
+      : undefined);
+  if (!rawUserId || !isObjectId(rawUserId)) return null;
+
+  const amountTotal = session.amount_total ?? 0;
+  if (amountTotal <= 0) return null;
+
+  const userId = parseObjectId(rawUserId, "user id");
+  const users = getDb().collection<UserDocument>("user");
+  const user = await users.findOne({ _id: userId });
+
+  const userName = user?.name ?? metadata.userName ?? "";
+  const userEmail = user?.email ?? metadata.userEmail ?? "";
+  if (!userName || !userEmail) return null;
+
+  const transactionId =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.id;
+
+  const doc: FundingDocument = {
+    userId,
+    userName,
+    userEmail,
+    amount: Math.round(amountTotal) / 100,
+    transactionId,
+    paymentStatus: "paid",
+    createdAt: createdAt ?? new Date(),
+  };
+
+  try {
+    const result = await fundingsCollection().insertOne(doc);
+    return {
+      fundingId: result.insertedId.toString(),
+      transactionId,
+      duplicate: false,
+    };
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: number }).code === 11000
+    ) {
+      return { fundingId: null, transactionId, duplicate: true };
+    }
+    throw error;
+  }
 }
 
 export async function handleStripeWebhook(
@@ -110,71 +176,61 @@ export async function handleStripeWebhook(
   }
 
   const session = event.data.object as Stripe.Checkout.Session;
-  if (session.payment_status !== "paid") {
+  const stored = await storePaidSession(
+    session,
+    event.created ? new Date(event.created * 1000) : undefined,
+  );
+  if (!stored) {
     return { received: true, processed: false };
   }
 
-  const metadata = session.metadata ?? {};
-  const rawUserId = metadata.userId;
-  if (!rawUserId || !isObjectId(rawUserId)) {
-    return { received: true, processed: false };
-  }
-
-  const amountTotal = session.amount_total ?? 0;
-  if (amountTotal <= 0) {
-    return { received: true, processed: false };
-  }
-
-  const userId = parseObjectId(rawUserId, "user id");
-  const users = getDb().collection<UserDocument>("user");
-  const user = await users.findOne({ _id: userId });
-
-  const userName = user?.name ?? metadata.userName ?? "";
-  const userEmail = user?.email ?? metadata.userEmail ?? "";
-  if (!userName || !userEmail) {
-    return { received: true, processed: false };
-  }
-
-  const transactionId =
-    typeof session.payment_intent === "string"
-      ? session.payment_intent
-      : session.id;
-
-  const doc: FundingDocument = {
-    userId,
-    userName,
-    userEmail,
-    amount: amountTotal / 100,
-    transactionId,
-    paymentStatus: "paid",
-    createdAt: event.created ? new Date(event.created * 1000) : new Date(),
+  return {
+    received: true,
+    processed: !stored.duplicate,
+    fundingId: stored.fundingId,
+    transactionId: stored.transactionId,
+    ...(stored.duplicate ? { duplicate: true } : {}),
   };
+}
 
-  try {
-    const result = await fundingsCollection().insertOne(doc);
-    return {
-      received: true,
-      processed: true,
-      fundingId: result.insertedId.toString(),
-      transactionId,
-    };
-  } catch (error) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      (error as { code?: number }).code === 11000
-    ) {
-      return { received: true, processed: false, duplicate: true };
-    }
-    throw error;
+export async function confirmCheckoutSession(
+  user: AuthUser,
+  sessionId: string,
+) {
+  const stripe = getStripe();
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+  const ownerId =
+    session.metadata?.userId ??
+    (typeof session.client_reference_id === "string"
+      ? session.client_reference_id
+      : undefined);
+  if (ownerId !== user._id) {
+    throw new ApiError(403, "Forbidden");
   }
+
+  if (session.payment_status === "paid") {
+    await storePaidSession(session);
+  }
+
+  return {
+    sessionId: session.id,
+    paymentStatus: session.payment_status,
+    amount: (session.amount_total ?? 0) / 100,
+    paid: session.payment_status === "paid",
+  };
+}
+
+function canViewAllFunding(role: UserRole) {
+  return role === "admin" || role === "volunteer";
 }
 
 export async function getFundingHistory(options: {
   userId?: string;
   page: number;
   limit: number;
+  sortBy?: "createdAt" | "amount";
+  sortOrder?: "asc" | "desc";
 }) {
   const collection = fundingsCollection();
   const filter: Filter<FundingDocument> = {};
@@ -183,20 +239,44 @@ export async function getFundingHistory(options: {
   }
 
   const { page, limit, skip } = getPagination(options.page, options.limit);
+  const sortBy = options.sortBy ?? "createdAt";
+  const direction = options.sortOrder === "asc" ? 1 : -1;
+  const sort: Sort =
+    sortBy === "createdAt"
+      ? { createdAt: direction, _id: direction }
+      : { amount: direction };
+
   const [total, docs] = await Promise.all([
     collection.countDocuments(filter),
-    collection
-      .find(filter)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .toArray(),
+    collection.find(filter).sort(sort).skip(skip).limit(limit).toArray(),
   ]);
 
   return {
     fundings: docs.map(serializeFunding),
     meta: getPaginationMeta(total, page, limit),
   };
+}
+
+export async function getFundingHistoryForUser(
+  user: AuthUser,
+  options: {
+    page: number;
+    limit: number;
+    sortBy?: "createdAt" | "amount";
+    sortOrder?: "asc" | "desc";
+  },
+) {
+  return getFundingHistory({
+    userId: canViewAllFunding(user.role) ? undefined : user._id,
+    ...options,
+  });
+}
+
+export async function getMyFundingHistory(
+  user: AuthUser,
+  options: { page: number; limit: number },
+) {
+  return getFundingHistory({ userId: user._id, ...options });
 }
 
 export async function getTotalFunding() {
@@ -221,11 +301,4 @@ export async function getTotalFunding() {
     totalFunding: result[0]?.total ?? 0,
     successfulTransactions: result[0]?.count ?? 0,
   };
-}
-
-export async function getMyFundingHistory(
-  user: AuthUser,
-  options: { page: number; limit: number },
-) {
-  return getFundingHistory({ userId: user._id, ...options });
 }
