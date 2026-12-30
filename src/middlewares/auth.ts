@@ -1,7 +1,6 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import { assertUserActive } from "../modules/auth/helpers.js";
 import { extractBearerToken, resolveUserFromToken } from "../modules/auth/service.js";
 
 export const requireAuth: RequestHandler = asyncHandler(
@@ -11,7 +10,6 @@ export const requireAuth: RequestHandler = asyncHandler(
       throw new ApiError(401, "Unauthorized");
     }
     const user = await resolveUserFromToken(token);
-    assertUserActive(user);
     req.user = user;
     next();
   },
