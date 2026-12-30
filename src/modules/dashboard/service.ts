@@ -9,19 +9,25 @@ import type { DashboardStats } from "./interface.js";
 export async function getAdminStats(): Promise<DashboardStats> {
   const db = getDb();
   const users = db.collection("user");
-  const donations = db.collection<DonationDocument>("donation");
+  const donations = db.collection<DonationDocument>("donationRequests");
   const fundings = db.collection<FundingDocument>("funding");
 
   const [totalDonors, fundingResult, statusResult] = await Promise.all([
     users.countDocuments({ role: "donor" }),
     fundings
-      .aggregate<{ total: number }>([
+      .aggregate<{ total: number; count: number }>([
         {
           $match: {
             paymentStatus: { $in: [...PAID_PAYMENT_STATUSES] },
           },
         },
-        { $group: { _id: null, total: { $sum: "$amount" } } },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: "$amount" },
+            count: { $sum: 1 },
+          },
+        },
       ])
       .toArray(),
     donations
@@ -48,6 +54,7 @@ export async function getAdminStats(): Promise<DashboardStats> {
   return {
     totalDonors,
     totalFunding: fundingResult[0]?.total ?? 0,
+    totalFundingTransactions: fundingResult[0]?.count ?? 0,
     totalDonationRequests,
     pendingRequests: statusCounts.pending,
     inprogressRequests: statusCounts.inprogress,
@@ -58,7 +65,7 @@ export async function getAdminStats(): Promise<DashboardStats> {
 
 export async function getDonorStats(userId: string) {
   const db = getDb();
-  const donations = db.collection<DonationDocument>("donation");
+  const donations = db.collection<DonationDocument>("donationRequests");
   const fundings = db.collection<FundingDocument>("funding");
   const userObjectId = parseObjectId(userId, "user id");
 
@@ -66,12 +73,12 @@ export async function getDonorStats(userId: string) {
     await Promise.all([
       donations
         .aggregate<{ _id: DonationStatus; count: number }>([
-          { $match: { requesterId: userObjectId } },
+          { $match: { requesterId: userId } },
           { $group: { _id: "$status", count: { $sum: 1 } } },
         ])
         .toArray(),
       donations.countDocuments({
-        donorId: userObjectId,
+        donorId: userId,
         status: "done",
       }),
       fundings
@@ -113,9 +120,9 @@ export async function getDonorStats(userId: string) {
 }
 
 export async function getRecentDonations(userId: string) {
-  const donations = getDb().collection<DonationDocument>("donation");
+  const donations = getDb().collection<DonationDocument>("donationRequests");
   const docs = await donations
-    .find({ requesterId: parseObjectId(userId, "user id") })
+    .find({ requesterId: userId })
     .sort({ createdAt: -1 })
     .limit(3)
     .toArray();
