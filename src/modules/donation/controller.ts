@@ -47,7 +47,11 @@ export const listMyDonations = asyncHandler(
 );
 
 export const getDonation = asyncHandler(async (req: Request, res: Response) => {
-  const donation = await donationService.getDonationById(String(req.params.id));
+  if (!req.user) throw new ApiError(401, "Unauthorized");
+  const donation = await donationService.getDonationById(
+    String(req.params.id),
+    req.user,
+  );
   return sendSuccess(res, {
     message: "Donation request fetched successfully",
     data: donation,
