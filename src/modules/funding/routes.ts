@@ -3,7 +3,10 @@ import * as fundingController from "./controller.js";
 import { requireAuth } from "../../middlewares/auth.js";
 import { requireRole } from "../../middlewares/role.js";
 import { validateBody } from "../../middlewares/validate.js";
-import { createCheckoutSessionSchema } from "./validation.js";
+import {
+  confirmCheckoutSessionSchema,
+  createCheckoutSessionSchema,
+} from "./validation.js";
 
 export const fundingWebhookRouter = Router();
 fundingWebhookRouter.post(
@@ -14,18 +17,27 @@ fundingWebhookRouter.post(
 
 const router = Router();
 
-router.get("/total", fundingController.getTotalFunding);
+const adminOrVolunteer = [requireAuth, requireRole("admin", "volunteer")];
+
+router.get("/stats", ...adminOrVolunteer, fundingController.getTotalFunding);
+router.get("/total", ...adminOrVolunteer, fundingController.getTotalFunding);
 router.post(
-  "/checkout-session",
+  ["/checkout", "/checkout-session"],
   requireAuth,
   validateBody(createCheckoutSessionSchema),
   fundingController.createCheckoutSession,
 );
-router.get("/history", requireAuth, fundingController.getMyHistory);
-router.get(
-  "/",
+router.post(
+  "/confirm",
   requireAuth,
-  requireRole("admin"),
+  validateBody(confirmCheckoutSessionSchema),
+  fundingController.confirmCheckoutSession,
+);
+router.get("/history", requireAuth, fundingController.getMyHistory);
+router.get("/", requireAuth, fundingController.getFundingHistory);
+router.get(
+  "/all",
+  ...adminOrVolunteer,
   fundingController.getAllFundingHistory,
 );
 
