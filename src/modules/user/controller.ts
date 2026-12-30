@@ -46,7 +46,9 @@ export const getUser = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const updateStatus = asyncHandler(async (req: Request, res: Response) => {
+  if (!req.user) throw new ApiError(401, "Unauthorized");
   const user = await userService.updateUserStatus(
+    req.user._id,
     String(req.params.id),
     req.body.status as UserStatus,
   );
@@ -54,7 +56,9 @@ export const updateStatus = asyncHandler(async (req: Request, res: Response) => 
 });
 
 export const updateRole = asyncHandler(async (req: Request, res: Response) => {
+  if (!req.user) throw new ApiError(401, "Unauthorized");
   const user = await userService.updateUserRole(
+    req.user._id,
     String(req.params.id),
     req.body.role as UserRole,
   );
