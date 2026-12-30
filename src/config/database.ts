@@ -30,7 +30,7 @@ export async function closeDB(): Promise<void> {
 export async function ensureIndexes(): Promise<void> {
   const database = getDb();
   const users = database.collection("user");
-  const donations = database.collection("donation");
+  const donations = database.collection("donationRequests");
   const fundings = database.collection("funding");
 
   await Promise.all([
